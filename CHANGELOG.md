@@ -3,6 +3,16 @@
 All notable changes to this project are documented here.
 Versioning follows [Semantic Versioning](https://semver.org/) (MAJOR.MINOR.PATCH).
 
+## v2.2 - 2026-11
+- **Open-loop load generator** in `ndt_event_cli.py` (`--load-model open`, Poisson/periodic arrivals, `--timeout`, `--drain`, `--seed`), `UNRESOLVED`/`LATE_REPLY` accounting and per-tenant `<log>.summary.json` with realized send rate
+- `AdmissionQueue`: **Deficit Round Robin** policy (`--sched-policy drr`, `--tenant-weights`), droppability decoupled from priority (`--droppable-tenants`), queue deadline (`--queue-deadline-ms` → `EXPIRED`), `snapshot()` + periodic `DTM_QUEUE_SNAPSHOT`
+- Fixed: DTM upstream took the first datagram on :7007 as the current command's ACK (no `event_id` check) — after one ONM ACK timeout all later ACKs were shifted by one; now matched by `event_id`, stale ACKs logged
+- Fixed: a timed-out/failed ONM apply was reported to the originating tenant as `ACK`; now `FAILED`
+- Fixed: every `DISCARDED` was broadcast to all N agents (N datagrams per drop); now only to the origin
+- Fixed: `run_experiment2.sh` collected `/tmp/onm_exp2.log`, but the ONM started by `launch_testbed.sh` logs to `/tmp/onm.log`
+- Documented the closed-loop artefacts (orphaned commands after client timeout, censoring, nominal≠realized rate) that affect Exp-2 results produced with v2.0/v2.1
+- New: `run_experiment2_v2.sh`, `experiment_2_v2_results.py`, `queueing_model.py`, `monitor_resources/sample_cpu.py`, `launch_testbed.sh --dtm-upstream-extra`, Kubernetes-free harness `tests/local_flow2/`, scheduler unit tests
+
 ## v2.1 - 2026-09
 - Fixed `--mode 1:1 --xrm` (was a silent no-op — no XRM container was ever added)
 - Fixed invalid-JSON bug in launch_ndts.sh's xrm-state pre-write

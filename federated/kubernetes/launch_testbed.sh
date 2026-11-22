@@ -63,6 +63,8 @@ XRM=0
 UPSTREAM=0       # --upstream: start ONM upstream server + DTM upstream
 UPSTREAM_MAX_QUEUE=0    # --max-queue N: DTM upstream AdmissionQueue size (0=unlimited)
 UPSTREAM_FIFO=0         # --disable-priorities: DTM upstream FIFO mode
+UPSTREAM_EXTRA=""       # --dtm-upstream-extra "...": extra dtm.py upstream args
+                        #   e.g. "--sched-policy drr --tenant-bounds '{\"0\":4}'"
 
 # ── Parse arguments ──────────────────────────────────────────
 while [[ $# -gt 0 ]]; do
@@ -77,6 +79,7 @@ while [[ $# -gt 0 ]]; do
         --upstream)           UPSTREAM=1;             shift   ;;
         --max-queue)          UPSTREAM_MAX_QUEUE="$2"; shift 2 ;;
         --disable-priorities) UPSTREAM_FIFO=1;         shift   ;;
+        --dtm-upstream-extra) UPSTREAM_EXTRA="$2";     shift 2 ;;
         *) echo "Unknown argument: $1"; exit 1 ;;
     esac
 done
@@ -521,7 +524,8 @@ EOF
         DTM_UPSTREAM_EXTRA=""
         [ "${UPSTREAM_MAX_QUEUE}" -gt 0 ] &&             DTM_UPSTREAM_EXTRA="${DTM_UPSTREAM_EXTRA} --max-queue ${UPSTREAM_MAX_QUEUE}"
         [ "${UPSTREAM_FIFO}" = "1" ] &&             DTM_UPSTREAM_EXTRA="${DTM_UPSTREAM_EXTRA} --disable-priorities"
-        echo "  DTM upstream args: queue=${UPSTREAM_MAX_QUEUE} fifo=${UPSTREAM_FIFO}"
+        DTM_UPSTREAM_EXTRA="${DTM_UPSTREAM_EXTRA} ${UPSTREAM_EXTRA}"
+        echo "  DTM upstream args: queue=${UPSTREAM_MAX_QUEUE} fifo=${UPSTREAM_FIFO} extra=${UPSTREAM_EXTRA}"
         kubectl exec pod-dtm -n "${NAMESPACE}" -- bash -c \
             "setsid python3 /app/dtm.py \
                 --proto udp \

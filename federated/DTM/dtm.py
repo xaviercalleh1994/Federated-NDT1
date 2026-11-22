@@ -533,6 +533,8 @@ def _broadcast_state_update(
     t_create_ns: int,
     queued_ids: set,
     status_override: Optional[Dict[int, str]] = None,
+    reason: str = "",
+    only_origin: bool = False,
 ) -> None:
     """
     Broadcast ON_STATE_UPDATE to all registered xrm-agents.
@@ -540,10 +542,21 @@ def _broadcast_state_update(
       ACK       — this agent's command was applied
       QUEUED    — this agent has a pending command
       PENDING   — idle
-      DISCARDED — this agent's command was dropped
+      DISCARDED — this agent's command was dropped (admission)
+      EXPIRED   — dropped at dispatch: exceeded --queue-deadline-ms
+      FAILED    — forwarded but no valid ACK from ONM (timeout/error)
+
+    only_origin=True (used for DISCARDED/EXPIRED, which carry no new ON
+    state) notifies just the originating agent. Previously every drop
+    was fanned out to all N agents, so a heavily-dropped tenant
+    generated N extra datagrams per command — artificial load that
+    competed with the dispatch path it was measuring.
     """
     queued_ndt_ids = registry.queued_ndt_ids(queued_ids)
-    for ndt_id, info in registry.all_agents().items():
+    agents = registry.all_agents()
+    if only_origin:
+        agents = {k: v for k, v in agents.items() if k == processed_ndt_id}
+    for ndt_id, info in agents.items():
         if status_override and ndt_id in status_override:
             your_status = status_override[ndt_id]
         elif ndt_id == processed_ndt_id:
@@ -565,6 +578,7 @@ def _broadcast_state_update(
             "t_create_ns":        t_create_ns,
             "your_status":        your_status,
             "ndt_id":             ndt_id,
+            "reason":             reason if ndt_id == processed_ndt_id else "",
         })
         try:
             bc_sock.sendto(msg, (info["ip"], info["bc_port"]))
@@ -576,9 +590,30 @@ def _broadcast_state_update(
         "processed_event_id": processed_event_id,
         "processed_ndt_id":   processed_ndt_id,
         "service":            service,
-        "n_agents":           len(registry.all_agents()),
+        "n_agents":           len(agents),
         "apply_ms":           apply_ms,
     })
+
+
+def parse_tenant_map(spec: str, name: str = "") -> Dict[int, float]:
+    """Parse a per-tenant map given either as JSON ('{"0": 4, "1": 2}')
+    or in the shell-friendly form '0:4,1:2' (no quotes needed when the
+    argument is nested inside kubectl exec bash -c "...")."""
+    spec = (spec or "").strip()
+    if not spec:
+        return {}
+    try:
+        if spec.startswith("{"):
+            return {int(k): float(v) for k, v in _json.loads(spec).items()}
+        out: Dict[int, float] = {}
+        for part in spec.replace(";", ",").split(","):
+            if part.strip():
+                k, v = part.split(":")
+                out[int(k)] = float(v)
+        return out
+    except Exception as exc:
+        print(f"[DTM-UPSTREAM] WARNING: bad {name} {spec!r}: {exc}", flush=True)
+        return {}
 
 
 def run_upstream(args: argparse.Namespace) -> None:
@@ -612,21 +647,43 @@ def run_upstream(args: argparse.Namespace) -> None:
     # requests for that tenant, e.g. '{"2": 8}'. Tenants not listed
     # keep today's always-admitted, unbounded-backlog behavior.
     # ─────────────────────────────────────────────────────────────
-    tenant_bounds: Dict[int, int] = {}
-    if getattr(args, "tenant_bounds", ""):
-        try:
-            tenant_bounds = {int(k): int(v) for k, v in
-                             _json.loads(args.tenant_bounds).items()}
-        except Exception as exc:
-            print(f"[DTM-UPSTREAM] WARNING: bad --tenant-bounds: {exc}",
-                  flush=True)
+    tenant_bounds: Dict[int, int] = {
+        k: int(v) for k, v in
+        parse_tenant_map(getattr(args, "tenant_bounds", ""),
+                         "--tenant-bounds").items()}
+
+    # ── NEW (2026-11, TNSM revision) — policy / weights / droppability ──
+    tenant_weights = parse_tenant_map(getattr(args, "tenant_weights", ""),
+                                      "--tenant-weights")
+    droppable: Optional[set] = None
+    if getattr(args, "droppable_tenants", ""):
+        droppable = {int(x) for x in
+                     str(args.droppable_tenants).replace(",", " ").split()}
+    policy = getattr(args, "sched_policy", "") or (
+        "fifo" if args.disable_priorities else "priority")
+    deadline_ns = int(float(getattr(args, "queue_deadline_ms", 0.0)) * 1e6)
+    run_ctx.update({
+        "sched_policy": policy,
+        "drop_prio_if_full": args.drop_prio_if_full,
+        "droppable_tenants": sorted(droppable) if droppable else None,
+        "tenant_weights": {str(k): v for k, v in tenant_weights.items()},
+        "queue_deadline_ms": getattr(args, "queue_deadline_ms", 0.0),
+    })
+    _build_log_prefix()
 
     aq = AdmissionQueue(
         max_queue          = args.max_queue,
         drop_prio_if_full  = args.drop_prio_if_full,
         disable_priorities = args.disable_priorities,
         tenant_bounds       = tenant_bounds,   # NEW (2026-08-26)
+        policy             = policy,
+        tenant_weights     = tenant_weights,
+        droppable_tenants  = droppable,
     )
+    print(f"[DTM-UPSTREAM] policy={policy} max_queue={args.max_queue} "
+          f"droppable={sorted(droppable) if droppable else f'prio>={args.drop_prio_if_full}'} "
+          f"weights={tenant_weights or 'equal'} deadline_ms={deadline_ns/1e6:g}",
+          flush=True)
 
     # Receive XR service commands from xrm-agents
     rx_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -717,6 +774,8 @@ def run_upstream(args: argparse.Namespace) -> None:
                     t_create_ns=int(ev.get("t_create_ns", 0)),
                     queued_ids=set(),
                     status_override={ndt_id: "DISCARDED"},
+                    reason=aq.last_drop_reason or "",
+                    only_origin=True,
                 )
 
     def _dispatch_loop() -> None:
@@ -731,6 +790,34 @@ def run_upstream(args: argparse.Namespace) -> None:
                 t_create_ns = item["t_create_ns"]
                 service     = ev.get("service", "")
                 node        = ev.get("payload", {}).get("node", "")
+
+                # ── NEW (2026-11) — queue deadline ─────────────────
+                # A command that waited longer than --queue-deadline-ms
+                # is no longer useful to its (real-time) tenant; drop it
+                # at dispatch instead of spending ON capacity on it.
+                # This also prevents "orphans": commands whose client
+                # already timed out but that still occupy the queue.
+                if deadline_ns > 0 and time.time_ns() - t_rx_ns > deadline_ns:
+                    log_event("DTM_UPSTREAM_EXPIRED", {
+                        "event_id": event_id, "ndt_id": ndt_id,
+                        "queue_ms": round((time.time_ns() - t_rx_ns) / 1e6, 3),
+                    })
+                    registry.clear_inflight(event_id)
+                    aq.mark_done(ndt_id)
+                    _broadcast_state_update(
+                        bc_sock, registry,
+                        processed_event_id=event_id,
+                        processed_ndt_id=ndt_id,
+                        service=service, node=node,
+                        state={}, apply_ms=0.0,
+                        t_applied_ns=time.time_ns(),
+                        t_create_ns=t_create_ns,
+                        queued_ids=set(),
+                        status_override={ndt_id: "EXPIRED"},
+                        reason="queue_deadline",
+                        only_origin=True,
+                    )
+                    continue
 
                 # Forward to ONM upstream
                 t_fwd_ns = time.time_ns()
@@ -753,7 +840,9 @@ def run_upstream(args: argparse.Namespace) -> None:
                         t_applied_ns=time.time_ns(),
                         t_create_ns=t_create_ns,
                         queued_ids=set(),
-                        status_override={ndt_id: "DISCARDED"},
+                        status_override={ndt_id: "FAILED"},
+                        reason="forward_error",
+                        only_origin=True,
                     )
                     continue
 
@@ -764,17 +853,44 @@ def run_upstream(args: argparse.Namespace) -> None:
                     "t_fwd_ns": t_fwd_ns,
                 })
 
-                # Wait for ACK from ONM
+                # Wait for the ACK *of this event* from ONM.
+                # ── FIX (2026-11) ───────────────────────────────────
+                # Previously the first datagram on :7007 was taken as
+                # the ACK of the current command, with no event_id
+                # check. After one ONM ACK timeout, the late ACK of the
+                # timed-out command was then attributed to the next
+                # command, and every subsequent ACK stayed shifted by
+                # one. Stale ACKs are now discarded and logged.
                 state    = {}
                 apply_ms = 0.0
                 ok       = False
-                try:
-                    ack_data, _ = ack_sock.recvfrom(65535)
-                    ack      = _loads(ack_data)
+                got_ack  = False
+                ack_deadline = time.monotonic() + args.onm_ack_timeout
+                while True:
+                    remaining = ack_deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    ack_sock.settimeout(remaining)
+                    try:
+                        ack_data, _ = ack_sock.recvfrom(65535)
+                    except socket.timeout:
+                        break
+                    try:
+                        ack = _loads(ack_data)
+                    except Exception:
+                        continue
+                    if str(ack.get("event_id", "")) != event_id:
+                        log_event("DTM_UPSTREAM_STALE_ACK", {
+                            "event_id": str(ack.get("event_id", "")),
+                            "expected": event_id,
+                        })
+                        continue
                     state    = ack.get("state", {})
                     apply_ms = float(ack.get("apply_ms", 0.0))
                     ok       = bool(ack.get("ok", False))
-                except socket.timeout:
+                    got_ack  = True
+                    break
+                if not got_ack:
                     log_event("DTM_UPSTREAM_ACK_TIMEOUT",
                               {"event_id": event_id, "ndt_id": ndt_id})
 
@@ -791,7 +907,10 @@ def run_upstream(args: argparse.Namespace) -> None:
                     "e2e_ms":      e2e_ms,
                     "t_create_ns": t_create_ns,
                     "t_rx_ns":     t_rx_ns,
+                    "t_fwd_ns":    t_fwd_ns,
                     "t_done_ns":   t_done_ns,
+                    "wait_ms":     round((t_fwd_ns - t_rx_ns) / 1e6, 3),
+                    "service_ms":  round((t_done_ns - t_fwd_ns) / 1e6, 3),
                     "queue_ms":    round((t_done_ns - t_rx_ns) / 1e6, 3),
                 })
 
@@ -802,6 +921,9 @@ def run_upstream(args: argparse.Namespace) -> None:
                 # (non-destructive peek — see AdmissionQueue.peek_ids)
                 queued_ids = aq.peek_ids()
 
+                # FIX (2026-11): a timed-out / failed apply used to be
+                # reported to the originating tenant as "ACK" (the
+                # originator always got ACK). It is now "FAILED".
                 _broadcast_state_update(
                     bc_sock, registry,
                     processed_event_id=event_id,
@@ -813,15 +935,28 @@ def run_upstream(args: argparse.Namespace) -> None:
                     t_applied_ns=t_done_ns,
                     t_create_ns=t_create_ns,
                     queued_ids=queued_ids,
+                    status_override=None if ok else {ndt_id: "FAILED"},
+                    reason="" if ok else ("onm_nok" if got_ack else "ack_timeout"),
                 )
 
                 count_done_event(event_id)
                 limit_reached()
 
+    # ── NEW (2026-11) — periodic queue snapshot (per-tenant backlog) ──
+    def _snapshot_loop() -> None:
+        period = float(getattr(args, "snapshot_interval", 1.0) or 0)
+        if period <= 0:
+            return
+        while True:
+            time.sleep(period)
+            log_event("DTM_QUEUE_SNAPSHOT", aq.snapshot())
+
     threading.Thread(target=_rx_loop,
                      name="upstream-rx", daemon=True).start()
     threading.Thread(target=_dispatch_loop,
                      name="upstream-dispatch", daemon=True).start()
+    threading.Thread(target=_snapshot_loop,
+                     name="upstream-snapshot", daemon=True).start()
 
     while True:
         limit_reached()
@@ -1082,13 +1217,45 @@ class AdmissionQueue:
     # `item` dicts themselves (which are not orderable) when two
     # entries share the same priority.
     # ─────────────────────────────────────────────────────────────
+    # ── NEW (2026-11, TNSM revision) ──────────────────────────────
+    # Scheduling policy is now selectable:
+    #   "priority" — strict priority heap (previous default behaviour)
+    #   "fifo"     — arrival order (== disable_priorities=True)
+    #   "drr"      — Deficit Round Robin across tenants (ndt_id), unit
+    #                cost per command, per-tenant weights (default 1).
+    #                Within a tenant, commands are served FIFO. This is
+    #                the fair-queueing baseline requested by reviewers.
+    # Droppability is decoupled from priority rank: if
+    # `droppable_tenants` is given (a set of ndt_ids), only those
+    # tenants are subject to the max_queue drop rule, whatever their
+    # priority; otherwise the legacy rule (priority >= drop_prio) holds.
+    # ─────────────────────────────────────────────────────────────
+    POLICIES = ("priority", "fifo", "drr")
+
     def __init__(self, max_queue: int, drop_prio_if_full: int,
                  disable_priorities: bool, no_queue: bool = False,
-                 tenant_bounds: Optional[Dict[int, int]] = None) -> None:
+                 tenant_bounds: Optional[Dict[int, int]] = None,
+                 policy: Optional[str] = None,
+                 tenant_weights: Optional[Dict[int, float]] = None,
+                 droppable_tenants: Optional[set] = None) -> None:
         self._max       = max_queue
         self._drop_prio = drop_prio_if_full
-        self._fifo      = disable_priorities
+        if policy is None:
+            policy = "fifo" if disable_priorities else "priority"
+        if policy not in self.POLICIES:
+            raise ValueError(f"unknown scheduling policy {policy!r}")
+        self._policy    = policy
+        self._fifo      = policy == "fifo"
         self._no_queue  = no_queue
+        self._weights: Dict[int, float] = tenant_weights or {}
+        self._droppable: Optional[set] = (set(droppable_tenants)
+                                          if droppable_tenants else None)
+        # DRR state: per-tenant FIFO queues, active ring, deficits
+        self._tq: Dict[int, deque] = defaultdict(deque)
+        self._active: deque = deque()
+        self._deficit: Dict[int, float] = defaultdict(float)
+        self._drr_cur: Optional[int] = None
+        self.last_drop_reason: Optional[str] = None
         self._heap: list = []
         self._counter    = itertools.count()
         self._lock       = threading.Lock()
@@ -1136,28 +1303,101 @@ class AdmissionQueue:
                 if self._dispatch_busy or self._qsize > 0:
                     drop_reason = "no_queue_busy"
             elif self._max > 0 and self._qsize >= self._max:
-                if self._fifo or priority >= self._drop_prio:
-                    drop_reason = "tail_drop" if self._fifo else "prio_drop"
+                if self._fifo:
+                    drop_reason = "tail_drop"
+                elif self._is_droppable(priority, ndt_id):
+                    drop_reason = ("tenant_drop" if self._droppable is not None
+                                   else "prio_drop")
             if drop_reason is None:
-                # order key: priority (lower = served first) in priority
-                # mode, or arrival sequence in fifo mode — either way the
-                # counter guarantees stable ordering and a valid heap
-                # comparison without ever touching `item`.
                 seq = next(self._counter)
-                order_key = seq if self._fifo else priority
-                heapq.heappush(self._heap, (order_key, seq, item))
+                if self._policy == "drr":
+                    t = ndt_id if ndt_id is not None else -1
+                    if not self._tq[t]:
+                        self._active.append(t)
+                    self._tq[t].append((seq, item))
+                else:
+                    # order key: priority (lower = served first) in
+                    # priority mode, or arrival sequence in fifo mode —
+                    # the counter guarantees stable ordering and a valid
+                    # heap comparison without ever touching `item`.
+                    order_key = seq if self._fifo else priority
+                    heapq.heappush(self._heap, (order_key, seq, item))
                 self._qsize += 1
                 if ndt_id is not None:
                     self._pending_by_tenant[ndt_id] += 1  # NEW (2026-08-26)
                 self._cond.notify()
+        self.last_drop_reason = drop_reason
         if drop_reason is not None:
             log_event("DTM_DROP", {
                 "event_id": event_id, "type": ev_type,
-                "priority": priority, "src": src,
+                "priority": priority, "src": src, "ndt_id": ndt_id,
                 "reason": drop_reason, "qsize": self._qsize,
             })
             return False
         return True
+
+    def _is_droppable(self, priority: int, ndt_id: Optional[int]) -> bool:
+        if self._droppable is not None:
+            return ndt_id in self._droppable
+        return priority >= self._drop_prio
+
+    @property
+    def policy(self) -> str:
+        return self._policy
+
+    def qsize(self) -> int:
+        with self._lock:
+            return self._qsize
+
+    def snapshot(self) -> Dict[str, object]:
+        """Per-tenant queued and admitted-pending counts (for logging)."""
+        with self._lock:
+            queued: Dict[int, int] = defaultdict(int)
+            for it in self._iter_items_locked():
+                queued[int(it.get("ndt_id", -1))] += 1
+            return {
+                "qsize": self._qsize,
+                "queued_by_tenant": {str(k): v for k, v in queued.items()},
+                "pending_by_tenant": {str(k): v for k, v in
+                                      self._pending_by_tenant.items() if v},
+            }
+
+    def _iter_items_locked(self):
+        if self._policy == "drr":
+            for q in self._tq.values():
+                for _, it in q:
+                    yield it
+        else:
+            for entry in self._heap:
+                yield entry[2]
+
+    def _pop_locked(self) -> dict:
+        if self._policy != "drr":
+            _, _, item = heapq.heappop(self._heap)
+            return item
+        # Deficit Round Robin, unit cost per command. Each time a tenant
+        # reaches the head of the active ring it is credited its quantum
+        # (= weight); it is served while its deficit covers one command,
+        # then rotated to the back. Empty tenants leave the ring and
+        # forfeit their deficit (standard DRR).
+        while True:
+            t = self._active[0]
+            if self._drr_cur != t:
+                self._deficit[t] += float(self._weights.get(t, 1.0))
+                self._drr_cur = t
+            if self._deficit[t] >= 1.0 and self._tq[t]:
+                self._deficit[t] -= 1.0
+                _, item = self._tq[t].popleft()
+                if not self._tq[t]:
+                    self._active.popleft()
+                    self._deficit[t] = 0.0
+                    self._drr_cur = None
+                return item
+            self._active.rotate(-1)
+            self._drr_cur = None
+
+    def _has_items_locked(self) -> bool:
+        return bool(self._active) if self._policy == "drr" else bool(self._heap)
 
     # ── NEW (2026-08-26) — bounded-but-admitted third admission state ──
     # Call once a request that was admitted through push() reaches a
@@ -1174,23 +1414,25 @@ class AdmissionQueue:
             if self._pending_by_tenant.get(ndt_id, 0) > 0:
                 self._pending_by_tenant[ndt_id] -= 1
 
-    def drain(self, max_items: int = 2000) -> List[dict]:
+    def drain(self, max_items: int = 2000,
+              timeout: Optional[float] = None) -> List[dict]:
+        deadline = (time.monotonic() + timeout) if timeout is not None else None
         with self._lock:
-            while not self._heap:
+            while not self._has_items_locked():
+                if deadline is not None and time.monotonic() >= deadline:
+                    return []
                 self._cond.wait(timeout=0.0005)
             batch: List[dict] = []
-            while self._heap and len(batch) < max_items:
-                _, _, item = heapq.heappop(self._heap)
-                batch.append(item)
+            while self._has_items_locked() and len(batch) < max_items:
+                batch.append(self._pop_locked())
                 self._qsize -= 1
         return batch
 
     def drain_up_to(self, max_items: int) -> List[dict]:
         with self._lock:
             batch: List[dict] = []
-            while self._heap and len(batch) < max_items:
-                _, _, item = heapq.heappop(self._heap)
-                batch.append(item)
+            while self._has_items_locked() and len(batch) < max_items:
+                batch.append(self._pop_locked())
                 self._qsize -= 1
         return batch
 
@@ -1206,7 +1448,7 @@ class AdmissionQueue:
     # ─────────────────────────────────────────────────────────────
     def peek_ids(self) -> set:
         with self._lock:
-            return {item[2]["event_id"] for item in self._heap}
+            return {it["event_id"] for it in self._iter_items_locked()}
 
 
 # ─────────────────────────────────────────────────────────────
@@ -1580,6 +1822,24 @@ def main() -> None:
                     help="[upstream] ONM IP for XR service commands")
     ap.add_argument("--onm-ack-timeout", type=float, default=10.0,
                     help="[upstream] seconds to wait for ONM ACK")
+    # ── NEW (2026-11, TNSM revision) ──
+    ap.add_argument("--sched-policy", default="",
+                    choices=["", "priority", "fifo", "drr"],
+                    help="[upstream] dispatch policy (default: priority, "
+                         "or fifo if --disable-priorities)")
+    ap.add_argument("--tenant-weights", default="",
+                    help="[upstream] DRR weights JSON, e.g. "
+                         "'{\"0\":4,\"1\":2}' (default 1 per tenant)")
+    ap.add_argument("--droppable-tenants", default="",
+                    help="[upstream] comma/space list of ndt_ids subject to "
+                         "the max-queue drop rule; overrides the "
+                         "priority-based --drop-prio-if-full rule")
+    ap.add_argument("--queue-deadline-ms", type=float, default=0.0,
+                    help="[upstream] drop commands at dispatch whose queue "
+                         "wait exceeds this (0 = disabled)")
+    ap.add_argument("--snapshot-interval", type=float, default=1.0,
+                    help="[upstream] seconds between DTM_QUEUE_SNAPSHOT "
+                         "log records (0 = disabled)")
     args = ap.parse_args()
 
     # ── Upstream mode ─────────────────────────────────────────

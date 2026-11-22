@@ -464,6 +464,7 @@ def run_agent(args: argparse.Namespace) -> None:
                     "event_id":    event_id,
                     "ndt_id":      ndt_id,
                     "your_status": your_status,
+                    "reason":      bc.get("reason", ""),
                     "state":       state_data,
                     "apply_ms":    apply_ms,
                     "e2e_ms":      e2e_ms,
