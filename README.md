@@ -560,7 +560,61 @@ The DTM's `AdmissionQueue` exposes an optional **per-tenant backlog bound** (`--
 
 It launches the baseline testbed, then swaps the auto-started DTM for one restarted with `--tenant-bounds` attached, runs the clients, and reports how many `tenant_bound_exceeded` events actually fired.
 
-> **Known limitation — this mechanism does not currently engage.** `ndt_event_cli.py` is a *synchronous* client: it blocks on each command's reply before sending the next one, so a tenant's in-flight request count never exceeds 1. No `--bound` value can trigger `tenant_bound_exceeded` under this client. Validating the bound requires an **open-loop load generator** (a client that keeps sending at the target rate regardless of pending replies) — not implemented yet.
+> **Superseded in v2.2** — use `run_experiment2_v2.sh --policies "priority_bounded drr_bounded"` (open-loop client). Original note: **this mechanism does not engage with the closed-loop client.** `ndt_event_cli.py` is a *synchronous* client: it blocks on each command's reply before sending the next one, so a tenant's in-flight request count never exceeds 1. No `--bound` value can trigger `tenant_bound_exceeded` under this client. Validating the bound requires an **open-loop load generator** (a client that keeps sending at the target rate regardless of pending replies) — not implemented yet.
+
+### Revised methodology (v2.2) — `run_experiment2_v2.sh`
+
+v2.2 replaces the closed-loop client for saturation studies and adds a fair-queueing baseline. **Results obtained with `run_experiment2.sh` at rates above the dispatcher capacity should not be reused** — see *Accounting artefacts of the closed-loop client* below.
+
+What changed:
+
+| Component | Change |
+|---|---|
+| `ndt_event_cli.py` | `--load-model open` (Poisson/periodic arrivals independent of replies), `--timeout`, `--drain`, `--seed`; statuses `UNRESOLVED` (censored at end) and `LATE_REPLY` records; `<log>.summary.json` with nominal vs **realized** rate and full accounting |
+| `dtm.py --mode upstream` | `--sched-policy priority\|fifo\|drr`, `--tenant-weights`, `--droppable-tenants` (droppability decoupled from priority), `--queue-deadline-ms` (`EXPIRED`), `DTM_QUEUE_SNAPSHOT` every second, ACKs matched by `event_id`, failed applies reported as `FAILED` (not `ACK`), drops notified only to the origin agent |
+| `launch_testbed.sh` | `--dtm-upstream-extra "..."` pass-through (maps accept `0:4,1:4` to avoid nested quoting) |
+| `monitor_resources/sample_cpu.py` | host CPU, max core, per-component CPU, busiest DTM-upstream thread |
+| `analysis/experiment_2_v2_results.py` | per-run accounting check, run-level mean ± 95 % CI, capacity, utilization, Jain fairness, CPU |
+| `analysis/queueing_model.py` | M/G/1 (P-K, Cobham) and G/G/1-corrected predictions, DRR bound, per condition |
+| `tests/local_flow2/` | Kubernetes-free harness: real DTM + XRM agents + clients, mock ONM |
+
+```bash
+# 1) capacity of the Flow-2 command path (single tenant ramp)
+./run_experiment2_v2.sh --ramp "20 40 60 80 100 140 200" --runs 3 --out /tmp/exp2v2
+# 2) policy sweep, N=4, open loop, 5 runs
+./run_experiment2_v2.sh --runs 5 --duration 120 --rate-list "5 10 15 20 25 30" \
+    --policies "priority fifo drr_bounded priority_bounded" --queue-list "8" --out /tmp/exp2v2
+# 3) droppability decoupled from priority / weighted DRR protecting the critical tenant
+./run_experiment2_v2.sh --policies priority --droppable "1" --tag drop1 --out /tmp/exp2v2
+./run_experiment2_v2.sh --policies wdrr_bounded --weights "0:3,1:1,2:1,3:1" --out /tmp/exp2v2
+# 4) scale of contention
+./run_experiment2_v2.sh --fanout 16 --rate-list "2 4 6" --out /tmp/exp2v2_n16
+# analyse
+python3 ../analysis/experiment_2_v2_results.py --logs /tmp/exp2v2 --out /tmp/exp2v2/results
+```
+
+For `*_bounded` policies the per-tenant buffer (`--tenant-bound`, default 4) is the only admission limit (`queue0`).
+
+#### Local reproduction without Kubernetes
+
+```bash
+cd federated/tests/local_flow2
+./run_local.sh /tmp/l2/x --rate 25 --queue 0 --policy drr --duration 40 \
+    --dtm-extra "--tenant-bounds 0:4,1:4,2:4,3:4" --client-extra "--load-model open"
+python3 summarize.py /tmp/l2/x
+python3 ../../analysis/queueing_model.py /tmp/l2/x
+python3 ../test_admission_queue.py          # scheduler unit tests
+```
+(Uses fixed per-NDT ports on one host, so N ≤ 5 locally. On a small host the arrival process seen by the DTM is burstier than Poisson; `queueing_model.py` reports the measured c_a² and a G/G/1-corrected prediction.)
+
+#### Accounting artefacts of the closed-loop client (pre-v2.2)
+
+Reproduced with the harness above (original code, rate 150, K=4, apply ≈ 12 ms):
+
+1. **Orphans.** `ndt_event_cli.py` abandons a command after 30 s and sends the next one, but the abandoned command stays in the DTM heap and may be served much later. Starved tenants therefore accumulate several queued commands although "one is in flight". This is how qsize exceeds K with four blocking clients, and why the droppable tenant only starts being dropped after ≈ 60 s at K=4 (later at K=8): Table III's > 99.99 % drop rates at K=4/8 are produced by orphans, not by the nominal load.
+2. **Censoring.** `TIMEOUT` commands were excluded from latency statistics, biasing the starved tenant's mean wait downward. The K-dependence of that wait is driven by orphan accumulation and by end-of-run drain (orphans served after the other clients stopped).
+3. **Nominal ≠ realized rate.** The closed-loop rate is capped by the round trip (≈ 38 cmd/s per tenant locally vs nominal 150).
+4. **Stale ACKs.** After one ONM ACK timeout, the late ACK was attributed to the next command (no `event_id` check) and every later ACK stayed shifted by one. Timed-out applies were also reported to the tenant as `ACK`.
 
 ---
 
@@ -568,5 +622,5 @@ It launches the baseline testbed, then swaps the auto-started DTM for one restar
 
 - **`--mode 1:1 --xrm` does not deploy XRM.** The 1:1 pod manifest (`dtm-ndt-pod.yaml`) has no XRM container defined; `--xrm` is silently ignored in this mode. XRM only works with `--mode federated`.
 - **`node-scanner` has no Dockerfile yet.** The service is fully implemented (`XRM/services/node-scanner/node_scanner.py`) and listed as a known service in `xrm.py`, but `deploy node-scanner <ndt>` will fail at pod-restart time because no `node-scanner:1.0` image exists. To use it, add a Dockerfile mirroring `XRM/services/actuator-control/Dockerfile` (swap the script name) and build/import the image first.
-- **`--tenant-bounds` cannot be validated with the current test client** (see above) — it is implemented and wired correctly in `dtm.py`, but exercising it meaningfully needs an open-loop load generator.
+- **`--tenant-bounds` needs the open-loop client** (`--load-model open`, v2.2) to engage; with the legacy closed-loop client a tenant never has more than one tracked command in flight.
 - If you launch `--xrm` **without** `--upstream` at the `launch_testbed.sh` level (i.e. you start ONM/DTM upstream by hand), pre-writing a service into `/tmp/xrm-state/ndt-<id>/state.json` directly via a shell one-liner risks producing invalid JSON if you're not careful with quoting inside `echo` — prefer the XRM CLI's `deploy` command, or Python's `json.dump()`, over hand-rolled `echo "{...}"` writes.

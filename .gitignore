@@ -2,3 +2,5 @@
 federated/ndt_deployment/mininet_ndts/manifests/
 federated/ndt_deployment/mininet_ndts/logs/
 /tmp/
+__pycache__/
+*.pyc

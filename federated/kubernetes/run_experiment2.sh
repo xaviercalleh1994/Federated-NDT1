@@ -292,7 +292,7 @@ collect_logs() {
 
     # ONM log
     kubectl exec pod-onm -n "${NAMESPACE}" -- \
-        cat /tmp/onm_exp2.log 2>/dev/null \
+        cat /tmp/onm.log 2>/dev/null \
         > "${log_dir}/onm.log" || true
 
     # Per-NDT DTM agent logs

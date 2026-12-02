@@ -110,8 +110,9 @@ import time
 import uuid
 import socket
 import argparse
+import random
 import threading
-from typing import Optional
+from typing import Dict, List, Optional, Tuple
 
 # ── Constants ────────────────────────────────────────────────
 XRM_AGENT_BASE_PORT = 8110   # xrm-agent pod internal port base (+ ndt_id)
@@ -147,53 +148,133 @@ class XrmAgentClient:
     UDP client for any XR service via xrm-agent NodePort.
     Sends XR_SERVICE_CMD and waits for XR_SERVICE_REPLY.
     One instance per NDT — each binds its own reply port.
+
+    Two ways to send:
+      send_cmd()   — blocking (closed loop): waits for the reply or
+                     `timeout` seconds.
+      send_async() — non-blocking (open loop): returns immediately; the
+                     reply is delivered to `on_reply(event_id, msg)` from
+                     the rx thread.
+    Replies that arrive after send_cmd() already gave up are counted in
+    `late_replies` and passed to `on_late` (if set) so that analysis can
+    see commands that were still served after the client timed out.
     """
     def __init__(self, node_ip: str, ndt_id: int,
                  service: str,
                  agent_port: Optional[int] = None,
-                 pod_ip: Optional[str] = None) -> None:
+                 pod_ip: Optional[str] = None,
+                 timeout: float = TIMEOUT_S,
+                 reply_port: Optional[int] = None) -> None:
         # pod_ip: connect directly to pod via Calico (bypasses NodePort)
         # node_ip: fallback via NodePort (may be blocked by Calico UDP NAT)
         self._node_ip    = pod_ip if pod_ip else node_ip
         self._ndt_id     = ndt_id
         self._service    = service
         self._agent_port = agent_port or (XRM_AGENT_BASE_PORT + ndt_id)
-        self._reply_port = REPLY_BASE_PORT + ndt_id
+        self._reply_port = reply_port or (REPLY_BASE_PORT + ndt_id)
+        self._timeout    = timeout if timeout and timeout > 0 else None
 
         self._tx_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._rx_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._rx_sock.setsockopt(
-            socket.SOL_SOCKET, socket.SO_RCVBUF, 2 * 1024 * 1024)
+            socket.SOL_SOCKET, socket.SO_RCVBUF, 8 * 1024 * 1024)
         self._rx_sock.setsockopt(
             socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._rx_sock.bind(("0.0.0.0", self._reply_port))
-        self._rx_sock.settimeout(TIMEOUT_S)
+        self._rx_sock.settimeout(1.0)
 
-        # Pending replies: event_id → {event, result}
+        # FIX (2026-11): the outgoing-interface lookup used to run on
+        # every send_cmd() call (an extra socket + connect per command).
+        self._client_ip = self._discover_client_ip()
+
+        # Pending replies: event_id → {event, result} (blocking) or
+        # event_id → {cb} (async)
         self._pending:      dict = {}
         self._pending_lock  = threading.Lock()
+        self._abandoned:    set  = set()   # timed-out blocking sends
+        self.late_replies   = 0
+        self.on_late        = None         # callable(event_id, msg, t_ns)
+        self._closed        = False
 
         threading.Thread(target=self._rx_loop,
                          name=f"cli-rx-{ndt_id}", daemon=True).start()
 
+    @staticmethod
+    def _discover_client_ip() -> str:
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.connect(("8.8.8.8", 80))
+            ip = s.getsockname()[0]
+            s.close()
+            return ip
+        except Exception:
+            return "127.0.0.1"
+
     def _rx_loop(self) -> None:
-        while True:
+        while not self._closed:
             try:
                 data, _ = self._rx_sock.recvfrom(65535)
             except socket.timeout:
                 continue
             except Exception:
+                if self._closed:
+                    return
                 continue
+            t_rx = time.time_ns()
             try:
                 msg = json.loads(data)
             except Exception:
                 continue
             event_id = str(msg.get("event_id", ""))
             with self._pending_lock:
-                entry = self._pending.get(event_id)
-            if entry:
+                entry = self._pending.pop(event_id, None)
+                late = entry is None and event_id in self._abandoned
+                if late:
+                    self._abandoned.discard(event_id)
+                    self.late_replies += 1
+            if entry is not None:
+                entry["t_rx_ns"] = t_rx
                 entry["result"] = msg
-                entry["event"].set()
+                if "cb" in entry:
+                    entry["cb"](event_id, msg, t_rx)
+                else:
+                    entry["event"].set()
+            elif late and self.on_late:
+                self.on_late(event_id, msg, t_rx)
+
+    def _build(self, event_id: str, fields: dict, priority: int,
+               t_create: int) -> bytes:
+        return json.dumps({
+            "type":        "XR_SERVICE_CMD",
+            "event_id":    event_id,
+            "service":     self._service,
+            "ndt_id":      self._ndt_id,
+            "priority":    priority,
+            "t_create_ns": t_create,
+            "reply_port":  self._reply_port,
+            "reply_ip":    self._client_ip,
+            "payload":     fields,
+        }).encode()
+
+    def send_async(self, fields: dict, priority: int, t_create_ns: int,
+                   on_reply) -> Tuple[str, int]:
+        """Open-loop send. Returns (event_id, t_sent_ns)."""
+        event_id = uuid.uuid4().hex[:16]
+        with self._pending_lock:
+            self._pending[event_id] = {"cb": on_reply, "result": None}
+        cmd = self._build(event_id, fields, priority, t_create_ns)
+        t_sent = time.time_ns()
+        self._tx_sock.sendto(cmd, (self._node_ip, self._agent_port))
+        return event_id, t_sent
+
+    def abandon(self, event_id: str) -> bool:
+        """Stop waiting for an async command (returns False if it
+        already resolved). A reply arriving later counts as late."""
+        with self._pending_lock:
+            if self._pending.pop(event_id, None) is None:
+                return False
+            self._abandoned.add(event_id)
+            return True
 
     def send_cmd(self, fields: dict,
                  priority: int = 50,
@@ -205,76 +286,72 @@ class XrmAgentClient:
         event_id  = uuid.uuid4().hex[:16]
         t_create  = t_create_ns or time.time_ns()
         ev        = threading.Event()
+        entry     = {"event": ev, "result": None}
 
         with self._pending_lock:
-            self._pending[event_id] = {"event": ev, "result": None}
+            self._pending[event_id] = entry
 
-        # Include client IP so xrm-agent can reply directly
-        # (in K8s UDP the source addr seen by the pod may be NAT'd)
-        # Use node_ip (not pod_ip) to find the correct outgoing interface
-        import socket as _socket
-        try:
-            _s = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
-            _s.connect(("8.8.8.8", 80))
-            client_ip = _s.getsockname()[0]
-            _s.close()
-        except Exception:
-            client_ip = "127.0.0.1"
-
-        cmd = json.dumps({
-            "type":        "XR_SERVICE_CMD",
-            "event_id":    event_id,
-            "service":     self._service,
-            "ndt_id":      self._ndt_id,
-            "priority":    priority,
-            "t_create_ns": t_create,
-            "reply_port":  self._reply_port,
-            "reply_ip":    client_ip,
-            "payload":     fields,
-        }).encode()
-
+        cmd = self._build(event_id, fields, priority, t_create)
         t_sent = time.time_ns()
         self._tx_sock.sendto(cmd, (self._node_ip, self._agent_port))
 
-        ev.wait(timeout=TIMEOUT_S)
+        ev.wait(timeout=self._timeout)
 
         with self._pending_lock:
-            entry = self._pending.pop(event_id, {})
-
+            if self._pending.pop(event_id, None) is not None:
+                # Gave up. NOTE: the command is NOT withdrawn from the
+                # DTM queue — it may still be served later ("orphan").
+                self._abandoned.add(event_id)
         result  = entry.get("result")
-        t_reply = time.time_ns()
+        t_reply = entry.get("t_rx_ns") or time.time_ns()
+        return _make_record(event_id, self._ndt_id, self._service,
+                            t_create, t_sent, t_reply, result)
 
-        if result is None:
-            return {
-                "event_id":    event_id,
-                "ndt_id":      self._ndt_id,
-                "service":     self._service,
-                "your_status": "TIMEOUT",
-                "t_create_ns": t_create,
-                "t_sent_ns":   t_sent,
-                "t_reply_ns":  t_reply,
-                "e2e_ms":      round((t_reply - t_create) / 1e6, 3),
-                "send_ms":     round((t_sent  - t_create) / 1e6, 3),
-                "wait_ms":     round((t_reply - t_sent)   / 1e6, 3),
-                "apply_ms":    None,
-                "state":       {},
-            }
+    def close(self) -> None:
+        self._closed = True
+        try:
+            self._tx_sock.close()
+            self._rx_sock.close()
+        except Exception:
+            pass
 
-        return {
-            "event_id":    event_id,
-            "ndt_id":      self._ndt_id,
-            "service":     self._service,
-            "your_status": result.get("your_status", "UNKNOWN"),
-            "t_create_ns": t_create,
-            "t_sent_ns":   t_sent,
-            "t_reply_ns":  t_reply,
-            "e2e_ms":      result.get("e2e_ms") or
-                           round((t_reply - t_create) / 1e6, 3),
-            "send_ms":     round((t_sent  - t_create) / 1e6, 3),
+
+def _make_record(event_id: str, ndt_id: int, service: str,
+                 t_create: int, t_sent: int, t_reply: int,
+                 result: Optional[dict],
+                 status_if_none: str = "TIMEOUT") -> dict:
+    rec = {
+        "event_id":    event_id,
+        "ndt_id":      ndt_id,
+        "service":     service,
+        "t_create_ns": t_create,
+        "t_sent_ns":   t_sent,
+        "t_reply_ns":  t_reply,
+        "send_ms":     round((t_sent  - t_create) / 1e6, 3),
+    }
+    if result is None:
+        rec.update({
+            "your_status": status_if_none,
+            "reason":      "",
+            "e2e_ms":      round((t_reply - t_create) / 1e6, 3),
             "wait_ms":     round((t_reply - t_sent)   / 1e6, 3),
-            "apply_ms":    result.get("apply_ms"),
-            "state":       result.get("state", {}),
-        }
+            "apply_ms":    None,
+            "state":       {},
+        })
+        return rec
+    rec.update({
+        "your_status": result.get("your_status", "UNKNOWN"),
+        "reason":      result.get("reason", ""),
+        # client-side e2e (create -> reply received) is always used, so
+        # every status is measured with the same clock and definition.
+        "e2e_ms":      round((t_reply - t_create) / 1e6, 3),
+        "agent_e2e_ms": result.get("e2e_ms"),
+        "wait_ms":     round((t_reply - t_sent)   / 1e6, 3),
+        "apply_ms":    result.get("apply_ms"),
+        "state":       result.get("state", {}),
+    })
+    return rec
+
 
     def get_context(self) -> dict:
         """Request current ON context from xrm-agent."""
@@ -313,7 +390,7 @@ class XrmAgentClient:
 def run_cli(args: argparse.Namespace) -> None:
     client = XrmAgentClient(args.node_ip, args.ndt_id,
                             args.service, args.agent_port,
-                            pod_ip=args.pod_ip)
+                            pod_ip=args.pod_ip, timeout=args.timeout)
 
     target = args.pod_ip if args.pod_ip else args.node_ip
     print(f"[NDT-CLI ndt_id={args.ndt_id}] "
@@ -383,88 +460,199 @@ def run_cli(args: argparse.Namespace) -> None:
 # ─────────────────────────────────────────────────────────────
 
 def run_auto(args: argparse.Namespace) -> None:
+    """
+    Automated experiment mode.
+
+    --load-model closed (legacy): one command in flight; the next command
+        is sent after the reply (or after --timeout) and the configured
+        --rate is only an upper bound. The REALIZED rate is reported in
+        the summary. Caveat: a command abandoned on timeout stays in the
+        DTM queue ("orphan"); its late reply is logged as LATE_REPLY.
+    --load-model open (recommended for saturation studies): commands are
+        emitted on an independent arrival process (--arrival poisson |
+        periodic) at --rate, regardless of replies. Commands still
+        outstanding --drain seconds after the end of the emission window
+        are logged as UNRESOLVED (censored), never silently dropped.
+
+    Besides the per-command JSONL log, a summary is written to
+    <log-file>.summary.json with nominal vs realized send rate and the
+    full status accounting (sent = Σ statuses + unresolved).
+    """
     global _log_file
     _log_file = args.log_file
+    rng = random.Random(args.seed if args.seed is not None
+                        else (os.getpid() ^ time.time_ns()))
 
-    client   = XrmAgentClient(args.node_ip, args.ndt_id,
-                              args.service, args.agent_port,
-                              pod_ip=args.pod_ip)
-    interval = 1.0 / args.rate if args.rate > 0 else 1.0
-    start    = time.monotonic()
-    sent     = 0
-    acked    = 0
-    discarded = 0
-    timeouts = 0
+    timeout = args.timeout
+    if args.load_model == "open" and args.timeout_open is not None:
+        timeout = args.timeout_open
+    client = XrmAgentClient(args.node_ip, args.ndt_id,
+                            args.service, args.agent_port,
+                            pod_ip=args.pod_ip, timeout=timeout)
 
-    # Load commands from script file or use service defaults
     commands = _load_commands(args.script) if args.script \
                else _default_commands(args.service)
 
-    print(f"[NDT-AUTO ndt_id={args.ndt_id}] "
-          f"service={args.service}", flush=True)
-    print(f"  rate={args.rate}/s  duration={args.duration}s  "
-          f"priority={args.priority}", flush=True)
+    counts: Dict[str, int] = {}
+    counts_lock = threading.Lock()
+
+    def _account(rec: dict) -> None:
+        with counts_lock:
+            counts[rec["your_status"]] = counts.get(rec["your_status"], 0) + 1
+        log_result(rec)
+
+    def _on_late(event_id: str, msg: dict, t_rx: int) -> None:
+        log_result({
+            "event_id": event_id, "ndt_id": args.ndt_id,
+            "record": "LATE_REPLY", "late_status": msg.get("your_status"),
+            "reason": msg.get("reason", ""), "t_reply_ns": t_rx,
+            "t_create_ns": msg.get("t_create_ns"),
+        })
+    client.on_late = _on_late
+
+    print(f"[NDT-AUTO ndt_id={args.ndt_id}] service={args.service} "
+          f"load={args.load_model}/{args.arrival} rate={args.rate}/s "
+          f"duration={args.duration}s priority={args.priority} "
+          f"timeout={timeout}", flush=True)
     print(f"  log → {_log_file}", flush=True)
 
-    cmd_idx = 0
-    while True:
-        elapsed = time.monotonic() - start
-        if args.duration > 0 and elapsed >= args.duration:
-            break
+    start_wall = time.time_ns()
+    start = time.monotonic()
+    sent = 0
+    send_lag_ms: List[float] = []
 
-        t_create = time.time_ns()
-        fields   = commands[cmd_idx % len(commands)]
-        cmd_idx += 1
+    if args.load_model == "closed":
+        interval = 1.0 / args.rate if args.rate > 0 else 1.0
+        while True:
+            elapsed = time.monotonic() - start
+            if args.duration > 0 and elapsed >= args.duration:
+                break
+            fields = commands[sent % len(commands)]
+            rec = client.send_cmd(fields, priority=args.priority,
+                                  t_create_ns=time.time_ns())
+            sent += 1
+            rec["load_model"] = "closed"
+            _account(rec)
+            if sent % 100 == 0:
+                print(f"[NDT-AUTO ndt_id={args.ndt_id}] sent={sent} "
+                      f"{counts} elapsed={elapsed:.1f}s", flush=True)
+            next_send = start + sent * interval
+            sleep_s = next_send - time.monotonic()
+            if sleep_s > 0:
+                time.sleep(sleep_s)
+        emit_end = time.monotonic()
+        # give in-flight late replies a chance to be logged
+        time.sleep(min(args.drain, 5.0))
+    else:
+        outstanding: Dict[str, dict] = {}
+        out_lock = threading.Lock()
 
-        result = client.send_cmd(fields, priority=args.priority,
-                                 t_create_ns=t_create)
-        sent += 1
-        status = result["your_status"]
-        if status == "ACK":
-            acked += 1
-        elif status == "DISCARDED":
-            discarded += 1
-        elif status == "TIMEOUT":
-            timeouts += 1
+        def _on_reply(event_id: str, msg: dict, t_rx: int) -> None:
+            with out_lock:
+                meta = outstanding.pop(event_id, None)
+            if meta is None:
+                return
+            rec = _make_record(event_id, args.ndt_id, args.service,
+                               meta["t_create"], meta["t_sent"], t_rx, msg)
+            rec["load_model"] = "open"
+            _account(rec)
 
-        log_result(result)
+        # optional per-command timeout in open loop (reaper)
+        stop_reaper = threading.Event()
 
-        if sent % 10 == 0:
-            print(f"[NDT-AUTO ndt_id={args.ndt_id}] "
-                  f"sent={sent} ack={acked} disc={discarded} "
-                  f"timeout={timeouts} elapsed={elapsed:.1f}s",
-                  flush=True)
+        def _reaper() -> None:
+            while not stop_reaper.wait(0.2):
+                if not timeout:
+                    continue
+                now = time.time_ns()
+                expired = []
+                with out_lock:
+                    for eid, meta in list(outstanding.items()):
+                        if (now - meta["t_sent"]) / 1e9 > timeout:
+                            expired.append((eid, outstanding.pop(eid)))
+                for eid, meta in expired:
+                    if client.abandon(eid):
+                        rec = _make_record(eid, args.ndt_id, args.service,
+                                           meta["t_create"], meta["t_sent"],
+                                           now, None, "TIMEOUT")
+                        rec["load_model"] = "open"
+                        _account(rec)
+        threading.Thread(target=_reaper, daemon=True).start()
 
-        # Rate control
-        next_send = start + sent * interval
-        sleep_s   = next_send - time.monotonic()
-        if sleep_s > 0:
-            time.sleep(sleep_s)
+        mean_gap = 1.0 / args.rate if args.rate > 0 else 1.0
+        next_t = start
+        while True:
+            gap = rng.expovariate(1.0 / mean_gap) \
+                if args.arrival == "poisson" else mean_gap
+            next_t += gap
+            if args.duration > 0 and next_t - start >= args.duration:
+                break
+            sleep_s = next_t - time.monotonic()
+            if sleep_s > 0:
+                time.sleep(sleep_s)
+            else:
+                send_lag_ms.append(-sleep_s * 1000.0)
+            t_create = time.time_ns()
+            fields = commands[sent % len(commands)]
+            # register under out_lock so a fast reply can't be missed
+            with out_lock:
+                eid, t_sent = client.send_async(fields, args.priority,
+                                                t_create, _on_reply)
+                outstanding[eid] = {"t_create": t_create, "t_sent": t_sent}
+            sent += 1
+            if sent % 500 == 0:
+                print(f"[NDT-AUTO ndt_id={args.ndt_id}] sent={sent} "
+                      f"{counts} outstanding={len(outstanding)}", flush=True)
+        emit_end = time.monotonic()
 
+        # drain: wait for outstanding replies, then censor the rest
+        deadline = time.monotonic() + args.drain
+        while time.monotonic() < deadline:
+            with out_lock:
+                if not outstanding:
+                    break
+            time.sleep(0.05)
+        stop_reaper.set()
+        now = time.time_ns()
+        with out_lock:
+            rest = list(outstanding.items())
+            outstanding.clear()
+        for eid, meta in rest:
+            client.abandon(eid)
+            rec = _make_record(eid, args.ndt_id, args.service,
+                               meta["t_create"], meta["t_sent"], now,
+                               None, "UNRESOLVED")
+            rec["load_model"] = "open"
+            _account(rec)
+
+    window = emit_end - start
+    summary = {
+        "ndt_id":            args.ndt_id,
+        "priority":          args.priority,
+        "service":           args.service,
+        "load_model":        args.load_model,
+        "arrival":           args.arrival if args.load_model == "open" else None,
+        "nominal_rate":      args.rate,
+        "duration_s":        args.duration,
+        "emission_window_s": round(window, 3),
+        "timeout_s":         timeout,
+        "drain_s":           args.drain,
+        "sent":              sent,
+        "realized_rate":     round(sent / window, 3) if window > 0 else None,
+        "status_counts":     dict(counts),
+        "accounted":         sum(counts.values()),
+        "late_replies":      client.late_replies,
+        "send_lag_ms_max":   round(max(send_lag_ms), 3) if send_lag_ms else 0.0,
+        "t_start_ns":        start_wall,
+    }
     client.close()
-
-    # Summary
-    print(f"\n[NDT-AUTO ndt_id={args.ndt_id}] Done", flush=True)
-    print(f"  sent={sent} ack={acked} "
-          f"discarded={discarded} timeout={timeouts}", flush=True)
-    if acked > 0:
-        try:
-            e2e_vals = []
-            with open(_log_file) as f:
-                for line in f:
-                    r = json.loads(line)
-                    if r.get("your_status") == "ACK" and \
-                       r.get("e2e_ms") is not None:
-                        e2e_vals.append(float(r["e2e_ms"]))
-            if e2e_vals:
-                avg = round(sum(e2e_vals) / len(e2e_vals), 3)
-                mn  = round(min(e2e_vals), 3)
-                mx  = round(max(e2e_vals), 3)
-                print(f"  e2e_ms: avg={avg}  min={mn}  max={mx}",
-                      flush=True)
-        except Exception:
-            pass
-    print(f"  log → {_log_file}", flush=True)
+    try:
+        with open(_log_file + ".summary.json", "w") as f:
+            json.dump(summary, f, indent=2)
+    except Exception:
+        pass
+    print(f"\n[NDT-AUTO ndt_id={args.ndt_id}] Done  {json.dumps(summary)}",
+          flush=True)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -554,6 +742,23 @@ def main() -> None:
                     help="[auto] Command script file path")
     ap.add_argument("--log-file",   default=LOG_FILE_DEFAULT,
                     help="[auto] Output log file")
+    # ── NEW (2026-11, TNSM revision) ──
+    ap.add_argument("--load-model", choices=["closed", "open"],
+                    default="closed",
+                    help="[auto] closed = one command in flight (legacy); "
+                         "open = independent arrivals at --rate")
+    ap.add_argument("--arrival", choices=["poisson", "periodic"],
+                    default="poisson", help="[auto/open] arrival process")
+    ap.add_argument("--timeout", type=float, default=TIMEOUT_S,
+                    help="[auto/closed, cli] seconds to wait per reply")
+    ap.add_argument("--timeout-open", type=float, default=0.0,
+                    help="[auto/open] per-command timeout (0 = none; "
+                         "outstanding commands become UNRESOLVED at end)")
+    ap.add_argument("--drain", type=float, default=10.0,
+                    help="[auto] seconds to wait for outstanding replies "
+                         "after the emission window")
+    ap.add_argument("--seed", type=int, default=None,
+                    help="[auto/open] RNG seed for the arrival process")
     args = ap.parse_args()
 
     if args.mode == "auto":
